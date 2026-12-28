@@ -1090,6 +1090,9 @@ def run_gui():
         from tkinter import ttk, filedialog, messagebox
     except ImportError as e:
         raise SystemExit('Tkinter is unavailable. Install python3-tk or use --cli.') from e
+    from concurrent.futures import Future
+    import threading
+    import time
     from gui_tooltips import add_tooltip
     from gui_controls import add_range_slider
 
@@ -1147,7 +1150,32 @@ def run_gui():
 
         preview_timer = root.after(180, refresh)
 
+    # Previews render on worker threads so the window keeps responding while
+    # a slow pattern computes. Only the newest request's result is shown;
+    # superseded renders finish in the background and are discarded.
+    preview_jobs = []            # [revision, future, started, announced]
+    preview_request = None       # newest (revision, params) not yet started
+    preview_revision = 0
+    preview_dispatch_timer = preview_poll_timer = None
+    preview_note = preview_input_error = ''
+    PREVIEW_WORKERS = 2          # one stale render may finish beside the newest
+
+    def stop_preview_work(event=None):
+        nonlocal preview_dispatch_timer, preview_poll_timer
+        if event is not None and event.widget is not root:
+            return
+        for timer in (preview_dispatch_timer, preview_poll_timer):
+            if timer is not None:
+                root.after_cancel(timer)
+        preview_dispatch_timer = preview_poll_timer = None
+        preview_jobs.clear()
+
+    def preview_idle():
+        return not (preview_jobs or preview_request or preview_dispatch_timer)
+
+    root.preview_idle = preview_idle  # Lets GUI tests wait for background renders.
     root.bind('<Destroy>', cancel_preview, add='+')
+    root.bind('<Destroy>', stop_preview_work, add='+')
     for key, (label, _) in FIELD_SPECS.items():
         row = ttk.Frame(field_frame)
         ttk.Label(row, text=label).pack(anchor='w')
@@ -1229,6 +1257,26 @@ def run_gui():
     ttk.Label(right, text='Grayscale height map preview', font=('TkDefaultFont', 13, 'bold')).pack(anchor='w')
     preview_label = ttk.Label(right, anchor='center')
     preview_label.pack(fill='both', expand=True, pady=10)
+    # Shown over the previous preview while a slow render is in progress.
+    preview_busy = ttk.Frame(right, padding=(18, 14), relief='solid', borderwidth=1)
+    preview_busy_text = tk.StringVar(master=root)
+    ttk.Label(preview_busy, textvariable=preview_busy_text,
+              font=('TkDefaultFont', 11, 'bold')).pack()
+    ttk.Label(preview_busy, text='You can keep changing settings.').pack(pady=(4, 0))
+    preview_busy_bar = ttk.Progressbar(preview_busy, mode='indeterminate', length=220)
+    preview_busy_bar.pack(fill='x', pady=(10, 0))
+
+    def show_preview_busy(pattern_name):
+        preview_busy_text.set(f'Rendering {pattern_name}…')
+        if preview_busy.winfo_manager() != 'place':
+            preview_busy.place(in_=preview_label, relx=.5, rely=.5, anchor='center')
+            preview_busy.lift()
+            preview_busy_bar.start(15)
+
+    def hide_preview_busy():
+        preview_busy_bar.stop()
+        preview_busy.place_forget()
+
     status = tk.StringVar(value='Preview is a reduced-resolution sample.')
     ttk.Label(right, textvariable=status, wraplength=480).pack(anchor='w', pady=8)
     right._preview_image = None
@@ -1276,7 +1324,9 @@ def run_gui():
         return kw
 
     def update_preview():
-        nonlocal preview_params
+        """Request a preview of the current settings without blocking the window."""
+        nonlocal preview_params, preview_request, preview_revision, preview_dispatch_timer
+        nonlocal preview_input_error
         cancel_preview()
         offset_state = ('disabled' if selected_pattern() == 'brick' and
                         values['brick_layout'].get() == 'herringbone' else 'normal')
@@ -1284,15 +1334,82 @@ def run_gui():
         field_sliders['brick_row_offset'].configure(state=offset_state)
         try:
             current_params = params()
-            im, meta = render_preview(**current_params)
-            photo = ImageTk.PhotoImage(im)
-            preview_label.configure(image=photo)
-            right._preview_image = photo
-            preview_params = current_params
-            status.set(f"{meta['pattern_name']} | preview {im.width} px | white = high"
-                       + (f" | {len(exclusion_zones)} exclusion zone(s)" if exclusion_zones else ''))
         except Exception as e:
-            status.set('Preview error: ' + str(e))
+            # A render already in flight may still land, but keep this message.
+            preview_input_error = 'Preview error: ' + str(e)
+            status.set(preview_input_error)
+            return
+        preview_input_error = ''
+        preview_revision += 1
+        preview_params = current_params
+        preview_request = preview_revision, current_params
+        if preview_busy.winfo_manager() == 'place':
+            show_preview_busy(PATTERNS[current_params['pattern']])
+        # Several updates in one event (e.g. Reset) coalesce into one render.
+        if preview_dispatch_timer is None:
+            preview_dispatch_timer = root.after_idle(dispatch_preview)
+
+    def dispatch_preview():
+        nonlocal preview_request, preview_dispatch_timer
+        preview_dispatch_timer = None
+        if preview_request is None or len(preview_jobs) >= PREVIEW_WORKERS:
+            return  # poll_preview starts it when a worker frees up.
+        revision, request = preview_request
+        preview_request = None
+        future = Future()
+        renderer = render_preview  # Resolve now so test patches see the call.
+
+        def work():
+            try:
+                future.set_result(renderer(**request))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        threading.Thread(target=work, name='dial-preview', daemon=True).start()
+        preview_jobs.append([revision, future, time.monotonic(), False])
+        schedule_preview_poll()
+
+    def schedule_preview_poll():
+        nonlocal preview_poll_timer
+        if preview_poll_timer is None:
+            preview_poll_timer = root.after(30, poll_preview)
+
+    def poll_preview():
+        nonlocal preview_poll_timer, preview_note
+        preview_poll_timer = None
+        for job in [job for job in preview_jobs if job[1].done()]:
+            preview_jobs.remove(job)
+            revision, future = job[:2]
+            if revision != preview_revision:
+                continue  # Superseded by a newer request; keep the screen as is.
+            try:
+                im, meta = future.result()
+            except Exception as e:
+                status.set('Preview error: ' + str(e))
+            else:
+                photo = ImageTk.PhotoImage(im)
+                preview_label.configure(image=photo)
+                right._preview_image = photo
+                status.set(preview_input_error or (
+                    preview_note + f"{meta['pattern_name']} | preview {im.width} px | white = high"
+                    + (f" | {len(exclusion_zones)} exclusion zone(s)" if exclusion_zones else '')))
+            preview_note = ''
+        if preview_request is not None and preview_dispatch_timer is None:
+            dispatch_preview()
+        for job in preview_jobs:
+            revision, _, started, announced = job
+            if (revision == preview_revision and not announced and not preview_input_error
+                    and time.monotonic() - started > .25):
+                job[3] = True
+                pattern_name = PATTERNS[preview_params['pattern']]
+                status.set(f'Rendering {pattern_name} preview…')
+                show_preview_busy(pattern_name)
+        newest_pending = (preview_request is not None or
+                          any(job[0] == preview_revision for job in preview_jobs))
+        if not newest_pending:
+            hide_preview_busy()
+        if preview_jobs:
+            schedule_preview_poll()
 
     def preview_on_focus_out(event):
         try:
@@ -1321,7 +1438,7 @@ def run_gui():
             root.config(cursor='')
 
     def reset_all():
-        nonlocal pitch_pattern
+        nonlocal pitch_pattern, preview_note
         exclusion_zones.clear()
         zones_button.configure(text='Exclusion zones (0)…')
         # Reset hidden fields as well as currently visible fields, then re-render.
@@ -1334,7 +1451,9 @@ def run_gui():
         pattern_combo.current(startup_pattern_index)
         field_canvas.yview_moveto(0)
         refresh_fields()
-        status.set('All values reset to startup defaults. ' + status.get())
+        # The reset preview arrives asynchronously; carry the note into its status.
+        preview_note = 'All values reset to startup defaults. '
+        status.set(preview_note + status.get())
 
     pattern_combo.bind('<<ComboboxSelected>>', refresh_fields)
     for key, widget in field_inputs.items():
