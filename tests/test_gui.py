@@ -16,6 +16,17 @@ def descendants(widget):
         yield from descendants(child)
 
 
+def settle_preview(root, timeout=120):
+    """Pump Tk until every background preview render has finished."""
+    deadline = time.monotonic() + timeout
+    root.update()
+    while not root.preview_idle():
+        if time.monotonic() > deadline:
+            raise AssertionError('Preview render did not finish in time')
+        root.update()
+        time.sleep(.01)
+
+
 class GuiTests(unittest.TestCase):
     def test_slider_clicks_and_drags_follow_pointer(self):
         from gui_controls import add_range_slider
@@ -109,7 +120,12 @@ class GuiTests(unittest.TestCase):
     def exercise_exclusion_editor(self, root):
         root.update()
         buttons = {w.cget('text'): w for w in descendants(root) if isinstance(w, ttk.Button)}
+        settle_preview(root)
         with patch.object(app, 'render_preview', wraps=app.render_preview) as preview:
+            def apply_and_settle():
+                controls['Apply to dial'].invoke()
+                settle_preview(root)
+
             buttons['Exclusion zones (0)…'].invoke()
             root.update()
             editor = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
@@ -124,7 +140,7 @@ class GuiTests(unittest.TestCase):
                                  if isinstance(c, ttk.Label) and c.grid_info()['row'] == row)
                     fields[label.cget('text')] = w
             controls['Add'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             root.update()
             zones = preview.call_args.kwargs['exclusion_zones']
             self.assertEqual(len(zones), 1)
@@ -135,12 +151,12 @@ class GuiTests(unittest.TestCase):
             fields['Width / circle diameter (mm)'].delete(0, 'end')
             fields['Width / circle diameter (mm)'].insert(0, '-1')
             controls['Update selected'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             self.assertEqual(preview.call_args.kwargs['exclusion_zones'][0]['shape'], 'rectangle')
             fields['Width / circle diameter (mm)'].delete(0, 'end')
             fields['Width / circle diameter (mm)'].insert(0, '3')
             controls['Update selected'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             zone = preview.call_args.kwargs['exclusion_zones'][0]
             self.assertEqual(zone['shape'], 'circle')
             self.assertEqual(zone['width_mm'], 3)
@@ -153,7 +169,7 @@ class GuiTests(unittest.TestCase):
             fields['Flat surface level (0–1)'].delete(0, 'end')
             fields['Flat surface level (0–1)'].insert(0, '.25')
             controls['Add'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             array, _ = app.render(**dict(preview.call_args.kwargs, pixels=128))
             self.assertEqual(array[32, 64], round(.25 * 65535))
             self.assertFalse(controls['Move up'].instate(['disabled']))
@@ -161,7 +177,7 @@ class GuiTests(unittest.TestCase):
             controls['Move up'].invoke()
             # Reordering remains staged until Apply to dial.
             self.assertEqual(preview.call_args.kwargs['exclusion_zones'][0], zone)
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             array, _ = app.render(**dict(preview.call_args.kwargs, pixels=128))
             self.assertEqual(array[32, 64], 65535)
             self.assertEqual(preview.call_args.kwargs['exclusion_zones'][1], zone)
@@ -172,14 +188,14 @@ class GuiTests(unittest.TestCase):
             controls['Move up'].invoke()  # Cannot move past the first position.
             self.assertEqual(listing.curselection(), (0,))
             controls['Move down'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             array, _ = app.render(**dict(preview.call_args.kwargs, pixels=128))
             self.assertEqual(array[32, 64], round(.25 * 65535))
             self.assertEqual(listing.curselection(), (1,))
             controls['Move down'].invoke()  # Cannot move past the last position.
             self.assertEqual(listing.curselection(), (1,))
             controls['Move up'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             ordered_zones = preview.call_args.kwargs['exclusion_zones']
             controls['Close'].invoke()
             with patch('inspection.open_inspection') as launch:
@@ -204,7 +220,7 @@ class GuiTests(unittest.TestCase):
             listing.selection_set(0)
             listing.event_generate('<<ListboxSelect>>')
             controls['Remove selected'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             self.assertEqual(preview.call_args.kwargs['exclusion_zones'], [])
             self.assertTrue(controls['Move up'].instate(['disabled']))
             self.assertTrue(controls['Move down'].instate(['disabled']))
@@ -217,10 +233,92 @@ class GuiTests(unittest.TestCase):
             editor = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
             controls = {w.cget('text'): w for w in descendants(editor) if isinstance(w, ttk.Button)}
             controls['Add'].invoke()
-            controls['Apply to dial'].invoke()
+            apply_and_settle()
             controls['Close'].invoke()
             buttons['Reset to defaults'].invoke()
+            settle_preview(root)
             self.assertEqual(preview.call_args.kwargs['exclusion_zones'], [])
+
+    def test_slow_preview_keeps_window_responsive(self):
+        """A slow pattern renders off the Tk thread; stale results are discarded."""
+        import threading
+        errors = []
+        release = threading.Event()
+        real_preview = app.render_preview
+
+        def slow_preview(**params):
+            if params['pattern'] == 'interlockingy':
+                release.wait(30)
+            return real_preview(**dict(params, pixels=128))
+
+        def scripted_mainloop(root, *args, **kwargs):
+            try:
+                settle_preview(root)
+                widgets = list(descendants(root))
+                combo = next(w for w in widgets if isinstance(w, ttk.Combobox)
+                             and tuple(w.cget('values')) == tuple(app.PATTERNS.values()))
+                preview_label = next(w for w in widgets if isinstance(w, ttk.Label) and w.cget('image'))
+                status = next(w for w in widgets if isinstance(w, ttk.Label)
+                              and w.master is preview_label.master and str(w.cget('textvariable')))
+                busy_bar = next(w for w in widgets if isinstance(w, ttk.Progressbar))
+                busy_box = busy_bar.master
+                busy_title = next(w for w in busy_box.winfo_children()
+                                  if isinstance(w, ttk.Label) and str(w.cget('textvariable')))
+                self.assertEqual(busy_box.winfo_manager(), '')
+                hobnail_image = preview_label.cget('image')
+                # Selecting the slow pattern returns control to Tk immediately.
+                combo.current(list(app.PATTERNS).index('interlockingy'))
+                started = time.monotonic()
+                combo.event_generate('<<ComboboxSelected>>')
+                root.update()
+                self.assertLess(time.monotonic() - started, 1)
+                deadline = time.monotonic() + 2
+                while 'Rendering' not in status.cget('text') and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(.01)
+                self.assertIn('Rendering Interlocking Y Blocks preview', status.cget('text'))
+                self.assertEqual(preview_label.cget('image'), hobnail_image)
+                # The overlay sits over the old preview, names the pattern, and animates.
+                root.update()
+                self.assertEqual(busy_box.winfo_manager(), 'place')
+                self.assertTrue(busy_box.winfo_ismapped())
+                self.assertEqual(root.tk.call('set', busy_title.cget('textvariable')),
+                                 'Rendering Interlocking Y Blocks…')
+                first_value = busy_bar['value']
+                deadline = time.monotonic() + 1
+                while busy_bar['value'] == first_value and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(.01)
+                self.assertNotEqual(busy_bar['value'], first_value)
+                # A newer selection is shown without waiting for the slow render.
+                combo.current(list(app.PATTERNS).index('sunburst'))
+                combo.event_generate('<<ComboboxSelected>>')
+                deadline = time.monotonic() + 10
+                while 'Sunburst' not in status.cget('text') or 'Rendering' in status.cget('text'):
+                    self.assertLess(time.monotonic(), deadline)
+                    root.update()
+                    time.sleep(.01)
+                sunburst_image = preview_label.cget('image')
+                self.assertNotEqual(sunburst_image, hobnail_image)
+                # The newest preview is in, so the overlay is gone even though the
+                # superseded Interlocking Y render is still running.
+                self.assertEqual(busy_box.winfo_manager(), '')
+                # When the superseded render finishes, it must not replace Sunburst.
+                release.set()
+                settle_preview(root)
+                self.assertEqual(preview_label.cget('image'), sunburst_image)
+                self.assertTrue(status.cget('text').startswith('Sunburst'))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                release.set()
+                root.destroy()
+
+        with patch.object(tk.Tk, 'mainloop', scripted_mainloop), \
+             patch.object(app, 'render_preview', side_effect=slow_preview):
+            app.run_gui()
+        if errors:
+            raise errors[0]
 
     def test_pattern_controls_preview_and_export(self):
         errors = []
@@ -372,6 +470,7 @@ class GuiTests(unittest.TestCase):
                     pixels = fields['Output pixels / side'][1]
                     pixels.delete(0, 'end')
                     pixels.insert(0, '256')
+                    settle_preview(root)
                     with patch.object(app, 'render_preview', wraps=app.render_preview) as preview:
                         slider = next(w for w in fields['3D dome effect (0–1)'][0].winfo_children()
                                       if isinstance(w, ttk.Scale))
@@ -461,21 +560,21 @@ class GuiTests(unittest.TestCase):
                     groove.event_generate('<FocusOut>')
                     root.update()
                     groove.focus_force()
-                    root.update()
+                    settle_preview(root)
                     with patch.object(app, 'render', wraps=app.render) as preview_render:
                         groove.delete(0, 'end')
                         groove.insert(0, '0.25')
                         root.update()
                         preview_render.assert_not_called()
                         depth.focus_set()
-                        root.update()
+                        settle_preview(root)
                         preview_render.assert_called_once()
                         self.assertEqual(preview_render.call_args.kwargs['groove_width_mm'], .25)
                         # Moving between unchanged fields does not render again.
                         groove.focus_set()
                         root.update()
                         depth.focus_set()
-                        root.update()
+                        settle_preview(root)
                         self.assertEqual(preview_render.call_count, 1)
                         # Invalid values leave the last valid preview in place.
                         preview_widget = next(w for w in descendants(root)
