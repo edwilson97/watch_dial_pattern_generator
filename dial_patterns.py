@@ -5,9 +5,12 @@ Dependencies: numpy, Pillow; Tkinter is part of most desktop Python distribution
 Height is stored as pixel brightness, never as simulated lighting.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
+import threading
 
 import numpy as np
 from PIL import Image, ImageTk
@@ -154,7 +157,15 @@ def _hex_vertices():
     return np.stack((radius * np.cos(angles), radius * np.sin(angles)), axis=1)
 
 
-def _asanoha_height(u, v, pitch_mm, line_width_mm, style='faceted'):
+def _normalize_peak(h):
+    """Scale so the highest point is 1 (skipped for an all-flat map)."""
+    peak = np.max(h)
+    if peak > 1e-6:
+        h = h / peak
+    return h
+
+
+def _asanoha_height(u, v, pitch_mm, line_width_mm, style='faceted', normalize=True):
     """Asanoha relief styles.
 
     engraved: flat surface with recessed hemp-leaf grooves.
@@ -206,10 +217,8 @@ def _asanoha_height(u, v, pitch_mm, line_width_mm, style='faceted'):
         raise ValueError("Asanoha style must be one of: faceted, rounded, engraved")
 
     h = np.clip(groove_mask * relief, 0, 1)
-    peak = np.max(h)
-    if peak > 1e-6:
-        h = h / peak
-    return h
+    # The peak is image-wide; render() normalizes after joining row strips.
+    return _normalize_peak(h) if normalize else h
 
 
 def _cube_height(u, v, pitch_mm, cube_gap_mm, cube_step_fraction):
@@ -508,6 +517,52 @@ def default_pitch(pattern):
     return PATTERN_PITCH_DEFAULTS.get(pattern, .75)
 
 
+def _default_render_threads():
+    """Worker threads for one render; leave a core free for the window."""
+    try:
+        requested = int(os.environ.get('DIAL_RENDER_THREADS', '0'))
+    except ValueError:
+        requested = 0
+    if requested > 0:
+        return requested
+    return max(1, min(8, (os.cpu_count() or 1) - 1))
+
+
+_RENDER_THREADS = _default_render_threads()
+_MIN_STRIP_ROWS = 64
+_render_pool = None
+_render_pool_lock = threading.Lock()
+
+
+def _render_executor():
+    global _render_pool
+    with _render_pool_lock:
+        if _render_pool is None or _render_pool._max_workers != _RENDER_THREADS:
+            _render_pool = ThreadPoolExecutor(_RENDER_THREADS, thread_name_prefix='dial-render')
+        return _render_pool
+
+
+def _render_rows(pattern_rows, coord, split=True):
+    """Evaluate pattern_rows over horizontal strips on several CPU cores.
+
+    Every pixel depends only on its own coordinates, so each strip computes
+    exactly the values the whole-image call would; NumPy releases the GIL
+    inside its array loops, letting strips run in parallel. Strips are
+    joined in order. Must not be called from a render-pool thread.
+    """
+    pixels = len(coord)
+    strips = min(_RENDER_THREADS * 2, pixels // _MIN_STRIP_ROWS) if split else 1
+    if _RENDER_THREADS < 2 or strips < 2:
+        return pattern_rows(coord)
+    edges = np.linspace(0, pixels, strips + 1).round().astype(int)
+
+    def strip(bounds):
+        top, bottom = bounds
+        return np.broadcast_to(pattern_rows(coord[top:bottom]), (bottom - top, pixels))
+
+    return np.concatenate(list(_render_executor().map(strip, zip(edges[:-1], edges[1:]))))
+
+
 def render(pattern='hobnail', size_mm=28.5, pixels=2048, pitch_mm=None,
            depth_mm=0.15, rotation=0.0, phase=0.0, softness=0.0,
            invert=False, circular=False, background=0.0, grooves=96,
@@ -655,193 +710,205 @@ def render(pattern='hobnail', size_mm=28.5, pixels=2048, pitch_mm=None,
         raise ValueError('Perlage ring pitch must be positive; overlap must be 0–0.5')
     # Pixel-center coordinates; no illumination, only geometry.
     coord = (np.arange(pixels, dtype=np.float32) + 0.5) * (size_mm / pixels) - size_mm / 2
+
+    def pattern_rows(y_coord):
+        """Heights for the image rows at y_coord: the whole image or one strip."""
+        x = coord[None, :]
+        y = y_coord[:, None]
+        ang = math.radians(rotation)
+        u = (x * math.cos(ang) + y * math.sin(ang)) / pitch_mm
+        v = (-x * math.sin(ang) + y * math.cos(ang)) / pitch_mm
+        pattern_x, pattern_y = x, y
+        if dome:
+            if pattern in ('moire', 'diamondlattice'):
+                pattern_x, pattern_y = _dome_coordinates(x, y, size_mm / 2, dome)
+            else:
+                u, v = _dome_coordinates(u, v, size_mm / (2 * pitch_mm), dome)
+        tau = 2 * math.pi
+        frac = lambda a: np.mod(a, 1.0)
+        tri = lambda a: 1.0 - 2.0 * np.abs(frac(a) - 0.5)
+        rr = np.sqrt(x*x + y*y)
+        theta = np.arctan2(y, x)
+
+        if pattern == 'interlockingy':
+            h = _interlocking_y_height(u + phase, v + phase, pitch_mm,
+                                       y_block_gap_mm, y_block_step_fraction)
+        elif pattern == 'ingenieur':
+            h = _ingenieur_height(u + phase, v + phase, pitch_mm, ingenieur_count,
+                                  ingenieur_gap_mm, ingenieur_feature_width_mm)
+        elif pattern == 'dimples':
+            h = _dimple_height(u + phase, v + phase, pitch_mm, dimple_diameter_mm)
+        elif pattern == 'brick':
+            h = _brick_height(u * pitch_mm + phase * brick_width_mm,
+                              v * pitch_mm, brick_width_mm, brick_height_mm,
+                              brick_joint_mm, brick_bevel_mm, brick_row_offset, brick_style,
+                              brick_layout)
+        elif pattern == 'hobnail':
+            h = 1 - 2 * np.maximum(np.abs(frac(u + phase) - .5), np.abs(frac(v + phase) - .5))
+            # A true truncated pyramid: fixed top plateau width in physical mm.
+            # softness retained as a backwards-compatible optional slope adjustment.
+            local = np.maximum(np.abs(frac(u + phase) - .5), np.abs(frac(v + phase) - .5))
+            half_top = top_width_mm / (2 * pitch_mm)
+            h = np.clip((.5 - local) / (.5 - half_top), 0, 1)
+            if softness:
+                h = np.clip(h / max(.05, 1 - .85 * softness), 0, 1)
+        elif pattern == 'tapisserie':
+            # Stepped raised square blocks with bevelled boundaries.
+            d = np.maximum(np.abs(frac(u + phase) - .5), np.abs(frac(v + phase) - .5))
+            # Distance from the cell boundary toward the square center, in mm.
+            # The recessed channel is centered on each grid line; the bevel
+            # begins at the inner channel edge and rises linearly to the top.
+            inward_mm = (.5 - d) * pitch_mm
+            channel_half = groove_width_mm / 2.0
+            if bevel_width_mm == 0:
+                h = (inward_mm >= channel_half).astype(np.float32)
+            else:
+                h = np.clip((inward_mm - channel_half) / bevel_width_mm, 0, 1)
+        elif pattern == 'sunburst':
+            # Radial, periodic groove field; finer grooves toward center.
+            h = .5 + .5 * np.cos(grooves * theta + tau * phase)
+            h = .5 + (h - .5) * (1 - .65 * softness)
+            # Single center pixel should not have an arbitrary angular value.
+            h = np.where(rr < size_mm / pixels, 0.5, h)
+        elif pattern == 'basketweave':
+            h = _woven_height(u + phase, v + phase, .22)
+        elif pattern == 'barleycorn':
+            # Stylized interlaced, elongated grain-shaped lobes (not a historic toolpath).
+            row = np.floor(v + phase).astype(np.int32)
+            shift = .5 * (row % 2)
+            fu = frac(u + shift + phase)
+            fv = frac(v + phase)
+            du = (fu - .5) / .48
+            dv = (fv - .5) / .46
+            grain = np.maximum(0, 1 - du*du - dv*dv)
+            ridge = .5 + .5 * np.cos(tau * (u - .28 * np.sin(tau * v) + phase))
+            h = .08 + .82 * grain + .10 * ridge
+            h = np.clip(h, 0, 1)
+        elif pattern == 'fishscales':
+            h = _fishscales_height(u + phase, v + phase, fishscales_style, softness)
+        elif pattern == 'horizontalribbing':
+            # Flat raised ribs and flat-bottomed channels with vertical walls.
+            # Center grooves on integer cycles; phase shifts across the ribs.
+            distance_mm = np.abs(frac(v + phase + .5) - .5) * pitch_mm
+            h = (distance_mm >= groove_width_mm / 2).astype(np.float32)
+        elif pattern == 'wave':
+            # Independent physical lateral meander and vertical ridge height.
+            lateral = wave_meander_mm / pitch_mm + .45 * softness
+            wave = .5 + .5 * np.cos(tau * (v + phase + lateral * np.sin(tau * u / 6)))
+            h = 1 - ridge_height_fraction * (1 - wave)
+        elif pattern == 'annularwave':
+            # Concentric circular ridges centered on the dial, with periodic Z-height.
+            # Rotation does not affect concentric geometry.
+            wave = .5 + .5 * np.cos(tau * (rr / pitch_mm + phase))
+            h = 1 - ridge_height_fraction * (1 - wave)
+            # Radial height depends only on radius; no directional lighting.
+        elif pattern == 'flinque':
+            # Radially organized intersecting sinusoidal guilloché waves.
+            radial = rr / pitch_mm
+            wave = radial + (.22 + .35 * softness) * np.sin(12 * theta + tau * phase)
+            h = .5 + .25 * np.cos(tau * wave) + .25 * np.cos(tau * (radial - .22 * np.sin(12*theta + tau*phase)))
+            h = np.clip(h, 0, 1)
+
+        elif pattern == 'graindorge':
+            # Staggered curved elongated grain lobes; grain_aspect sets length/width.
+            # Independent pitch along x, staggered rows along y.
+            rows = np.floor(v + phase).astype(np.int32)
+            a = frac(u / grain_aspect + .5 * (rows % 2) + phase) - .5
+            b = frac(v + phase) - .5
+            warp = a + amplitude * .25 * np.sin(tau * b)
+            ellipse = (warp / .48)**2 + (b / .46)**2
+            grain = np.clip(1 - ellipse, 0, 1)
+            # Fine central grain vein; pure height, not optical shading.
+            vein = np.exp(-((warp + .06 * np.sin(tau*b)) / .055)**2)
+            h = np.clip(.90 * grain**.65 + .10 * vein * (grain > 0), 0, 1)
+        elif pattern == 'flamme':
+            # Curved radial flames with radius-dependent taper of angular width.
+            # Flame taper controls narrowing of ridges toward the outer radius.
+            radius_fraction = np.clip(rr / (size_mm / 2), 0, 1)
+            swept = grooves * theta / tau + amplitude * np.sin(tau * rr / secondary_pitch_mm)
+            ridge = .5 + .5 * np.cos(tau * (swept + phase))
+            power = 1 + 5 * flame_taper * radius_fraction
+            h = ridge ** power
+            h = np.where(rr < size_mm / pixels, 0.5, h)
+        elif pattern == 'panier':
+            # Interlaced curved bands with independently adjustable bowing.
+            ua = u + ribbon_curvature * np.sin(tau * v / 4) + phase
+            va = v + ribbon_curvature * np.sin(tau * u / 4) + phase
+            h = _woven_height(ua, va, .15)
+        elif pattern == 'escargot':
+            # Archimedean spiral: phase advances with radius and azimuth.
+            h = .5 + .5 * np.cos(tau * (rr / pitch_mm - grooves * theta / tau + phase))
+        elif pattern == 'moire':
+            t = math.radians(angle_deg)
+            wave_a = np.cos(tau * (pattern_x / pitch_mm + phase))
+            wave_b = np.cos(tau * ((pattern_x*np.cos(t) + pattern_y*np.sin(t)) / secondary_pitch_mm + phase))
+            h = np.clip(.5 + .25 * (wave_a + wave_b), 0, 1)
+        elif pattern == 'chevron':
+            # Mirrored diagonal ridges, alternating direction by row.
+            row = np.floor(v + phase).astype(np.int32)
+            zig = np.abs(frac(u + phase) - .5)
+            h = .5 + .5 * np.cos(tau * (v + phase + amplitude * np.where(row % 2 == 0, zig, -zig)))
+        elif pattern == 'spirograph':
+            h = _spirograph_height(coord, int(spirograph_fixed_teeth), int(spirograph_rolling_teeth),
+                                   spirograph_pen_offset, spirograph_diameter_mm,
+                                   groove_width_mm, rotation, spirograph_style)
+        elif pattern == 'rosette':
+            petals = np.cos(grooves * theta + tau * phase)
+            secondary = np.cos(2 * grooves * theta + tau * phase)
+            modulation = (1 - rosette_harmonics) * petals + rosette_harmonics * secondary
+            h = .5 + .5 * np.cos(tau * (rr / pitch_mm + amplitude * modulation))
+            h = np.where(rr < size_mm / pixels, 0.5, h)
+        elif pattern == 'radialchecker':
+            h = _radial_checker_height(rr, theta - ang, size_mm / 2, radial_inner_radius_mm,
+                                       int(checker_rings), int(checker_sectors), checker_growth, phase, bevel_width_mm)
+        elif pattern == 'turbine':
+            h = _turbine_height(rr, theta - ang, size_mm / 2, radial_inner_radius_mm,
+                                int(turbine_rings), int(segments), turbine_twist,
+                                turbine_line_width_mm, bevel_width_mm, phase)
+        elif pattern == 'sectorrings':
+            rings = .5 + .5 * np.cos(tau * (rr / pitch_mm + phase))
+            sector = .5 + .5 * np.cos(segments * theta)
+            h = np.clip(rings * (.5 + .5 * sector), 0, 1)
+        elif pattern == 'honeycomb':
+            # Signed distance to the six flat edges of the nearest hexagonal cell.
+            xx, yy = _hex_cell_coordinates(u, v)
+            edge = .5 - np.maximum.reduce([np.abs(xx),
+                np.abs(.5*xx + np.sqrt(3)/2*yy),
+                np.abs(-.5*xx + np.sqrt(3)/2*yy)])
+            # Recessed hexagonal joints, bevel, then a flat cell interior.
+            joint_half = .025
+            bevel = .10 + .30*softness
+            h = np.clip((edge-joint_half)/bevel, 0, 1)
+        elif pattern == 'perlage':
+            h = _perlage_height(u + phase, v + phase, pitch_mm,
+                                perlage_ring_pitch_mm, perlage_overlap)
+        elif pattern == 'diamondlattice':
+            t = math.radians(angle_deg)
+            a = (pattern_x*np.cos(t) + pattern_y*np.sin(t))/pitch_mm
+            b = (pattern_x*np.cos(t) - pattern_y*np.sin(t))/pitch_mm
+            da = np.abs(frac(a + phase)-.5)*2
+            db = np.abs(frac(b + phase)-.5)*2
+            h = np.clip((1-da)*(1-db), 0, 1)
+        elif pattern == 'isometriccubes':
+            h = _cube_height(u + phase, v + phase, pitch_mm, cube_gap_mm, cube_step_fraction)
+        elif pattern == 'fanscallop':
+            xx, t, distance = _scallop_coordinates(u + phase, v + phase)
+            radial = np.hypot(xx, t)
+            ribs = .5 + .5*np.cos(tau*radial*(1+amplitude))
+            envelope = np.sin(np.pi*t)**2 * np.cos(np.pi*xx)**2
+            h = np.clip(distance/.035, 0, 1) * (.15 + .85*envelope*ribs)
+        elif pattern == 'asanoha':
+            h = _asanoha_height(u + phase, v + phase, pitch_mm, line_width_mm, asanoha_style,
+                                normalize=False)
+        return h
+
+    # Spirograph builds its own full grid and already skips empty regions.
+    h = _render_rows(pattern_rows, coord, split=pattern != 'spirograph')
+    if pattern == 'asanoha' and asanoha_style != 'engraved':
+        h = _normalize_peak(h)  # Image-wide peak, as before strips existed.
     x = coord[None, :]
     y = coord[:, None]
-    ang = math.radians(rotation)
-    u = (x * math.cos(ang) + y * math.sin(ang)) / pitch_mm
-    v = (-x * math.sin(ang) + y * math.cos(ang)) / pitch_mm
-    pattern_x, pattern_y = x, y
-    if dome:
-        if pattern in ('moire', 'diamondlattice'):
-            pattern_x, pattern_y = _dome_coordinates(x, y, size_mm / 2, dome)
-        else:
-            u, v = _dome_coordinates(u, v, size_mm / (2 * pitch_mm), dome)
-    tau = 2 * math.pi
-    frac = lambda a: np.mod(a, 1.0)
-    tri = lambda a: 1.0 - 2.0 * np.abs(frac(a) - 0.5)
     rr = np.sqrt(x*x + y*y)
-    theta = np.arctan2(y, x)
-
-    if pattern == 'interlockingy':
-        h = _interlocking_y_height(u + phase, v + phase, pitch_mm,
-                                   y_block_gap_mm, y_block_step_fraction)
-    elif pattern == 'ingenieur':
-        h = _ingenieur_height(u + phase, v + phase, pitch_mm, ingenieur_count,
-                              ingenieur_gap_mm, ingenieur_feature_width_mm)
-    elif pattern == 'dimples':
-        h = _dimple_height(u + phase, v + phase, pitch_mm, dimple_diameter_mm)
-    elif pattern == 'brick':
-        h = _brick_height(u * pitch_mm + phase * brick_width_mm,
-                          v * pitch_mm, brick_width_mm, brick_height_mm,
-                          brick_joint_mm, brick_bevel_mm, brick_row_offset, brick_style,
-                          brick_layout)
-    elif pattern == 'hobnail':
-        h = 1 - 2 * np.maximum(np.abs(frac(u + phase) - .5), np.abs(frac(v + phase) - .5))
-        # A true truncated pyramid: fixed top plateau width in physical mm.
-        # softness retained as a backwards-compatible optional slope adjustment.
-        local = np.maximum(np.abs(frac(u + phase) - .5), np.abs(frac(v + phase) - .5))
-        half_top = top_width_mm / (2 * pitch_mm)
-        h = np.clip((.5 - local) / (.5 - half_top), 0, 1)
-        if softness:
-            h = np.clip(h / max(.05, 1 - .85 * softness), 0, 1)
-    elif pattern == 'tapisserie':
-        # Stepped raised square blocks with bevelled boundaries.
-        d = np.maximum(np.abs(frac(u + phase) - .5), np.abs(frac(v + phase) - .5))
-        # Distance from the cell boundary toward the square center, in mm.
-        # The recessed channel is centered on each grid line; the bevel
-        # begins at the inner channel edge and rises linearly to the top.
-        inward_mm = (.5 - d) * pitch_mm
-        channel_half = groove_width_mm / 2.0
-        if bevel_width_mm == 0:
-            h = (inward_mm >= channel_half).astype(np.float32)
-        else:
-            h = np.clip((inward_mm - channel_half) / bevel_width_mm, 0, 1)
-    elif pattern == 'sunburst':
-        # Radial, periodic groove field; finer grooves toward center.
-        h = .5 + .5 * np.cos(grooves * theta + tau * phase)
-        h = .5 + (h - .5) * (1 - .65 * softness)
-        # Single center pixel should not have an arbitrary angular value.
-        h = np.where(rr < size_mm / pixels, 0.5, h)
-    elif pattern == 'basketweave':
-        h = _woven_height(u + phase, v + phase, .22)
-    elif pattern == 'barleycorn':
-        # Stylized interlaced, elongated grain-shaped lobes (not a historic toolpath).
-        row = np.floor(v + phase).astype(np.int32)
-        shift = .5 * (row % 2)
-        fu = frac(u + shift + phase)
-        fv = frac(v + phase)
-        du = (fu - .5) / .48
-        dv = (fv - .5) / .46
-        grain = np.maximum(0, 1 - du*du - dv*dv)
-        ridge = .5 + .5 * np.cos(tau * (u - .28 * np.sin(tau * v) + phase))
-        h = .08 + .82 * grain + .10 * ridge
-        h = np.clip(h, 0, 1)
-    elif pattern == 'fishscales':
-        h = _fishscales_height(u + phase, v + phase, fishscales_style, softness)
-    elif pattern == 'horizontalribbing':
-        # Flat raised ribs and flat-bottomed channels with vertical walls.
-        # Center grooves on integer cycles; phase shifts across the ribs.
-        distance_mm = np.abs(frac(v + phase + .5) - .5) * pitch_mm
-        h = (distance_mm >= groove_width_mm / 2).astype(np.float32)
-    elif pattern == 'wave':
-        # Independent physical lateral meander and vertical ridge height.
-        lateral = wave_meander_mm / pitch_mm + .45 * softness
-        wave = .5 + .5 * np.cos(tau * (v + phase + lateral * np.sin(tau * u / 6)))
-        h = 1 - ridge_height_fraction * (1 - wave)
-    elif pattern == 'annularwave':
-        # Concentric circular ridges centered on the dial, with periodic Z-height.
-        # Rotation does not affect concentric geometry.
-        wave = .5 + .5 * np.cos(tau * (rr / pitch_mm + phase))
-        h = 1 - ridge_height_fraction * (1 - wave)
-        # Radial height depends only on radius; no directional lighting.
-    elif pattern == 'flinque':
-        # Radially organized intersecting sinusoidal guilloché waves.
-        radial = rr / pitch_mm
-        wave = radial + (.22 + .35 * softness) * np.sin(12 * theta + tau * phase)
-        h = .5 + .25 * np.cos(tau * wave) + .25 * np.cos(tau * (radial - .22 * np.sin(12*theta + tau*phase)))
-        h = np.clip(h, 0, 1)
-
-    elif pattern == 'graindorge':
-        # Staggered curved elongated grain lobes; grain_aspect sets length/width.
-        # Independent pitch along x, staggered rows along y.
-        rows = np.floor(v + phase).astype(np.int32)
-        a = frac(u / grain_aspect + .5 * (rows % 2) + phase) - .5
-        b = frac(v + phase) - .5
-        warp = a + amplitude * .25 * np.sin(tau * b)
-        ellipse = (warp / .48)**2 + (b / .46)**2
-        grain = np.clip(1 - ellipse, 0, 1)
-        # Fine central grain vein; pure height, not optical shading.
-        vein = np.exp(-((warp + .06 * np.sin(tau*b)) / .055)**2)
-        h = np.clip(.90 * grain**.65 + .10 * vein * (grain > 0), 0, 1)
-    elif pattern == 'flamme':
-        # Curved radial flames with radius-dependent taper of angular width.
-        # Flame taper controls narrowing of ridges toward the outer radius.
-        radius_fraction = np.clip(rr / (size_mm / 2), 0, 1)
-        swept = grooves * theta / tau + amplitude * np.sin(tau * rr / secondary_pitch_mm)
-        ridge = .5 + .5 * np.cos(tau * (swept + phase))
-        power = 1 + 5 * flame_taper * radius_fraction
-        h = ridge ** power
-        h = np.where(rr < size_mm / pixels, 0.5, h)
-    elif pattern == 'panier':
-        # Interlaced curved bands with independently adjustable bowing.
-        ua = u + ribbon_curvature * np.sin(tau * v / 4) + phase
-        va = v + ribbon_curvature * np.sin(tau * u / 4) + phase
-        h = _woven_height(ua, va, .15)
-    elif pattern == 'escargot':
-        # Archimedean spiral: phase advances with radius and azimuth.
-        h = .5 + .5 * np.cos(tau * (rr / pitch_mm - grooves * theta / tau + phase))
-    elif pattern == 'moire':
-        t = math.radians(angle_deg)
-        wave_a = np.cos(tau * (pattern_x / pitch_mm + phase))
-        wave_b = np.cos(tau * ((pattern_x*np.cos(t) + pattern_y*np.sin(t)) / secondary_pitch_mm + phase))
-        h = np.clip(.5 + .25 * (wave_a + wave_b), 0, 1)
-    elif pattern == 'chevron':
-        # Mirrored diagonal ridges, alternating direction by row.
-        row = np.floor(v + phase).astype(np.int32)
-        zig = np.abs(frac(u + phase) - .5)
-        h = .5 + .5 * np.cos(tau * (v + phase + amplitude * np.where(row % 2 == 0, zig, -zig)))
-    elif pattern == 'spirograph':
-        h = _spirograph_height(coord, int(spirograph_fixed_teeth), int(spirograph_rolling_teeth),
-                               spirograph_pen_offset, spirograph_diameter_mm,
-                               groove_width_mm, rotation, spirograph_style)
-    elif pattern == 'rosette':
-        petals = np.cos(grooves * theta + tau * phase)
-        secondary = np.cos(2 * grooves * theta + tau * phase)
-        modulation = (1 - rosette_harmonics) * petals + rosette_harmonics * secondary
-        h = .5 + .5 * np.cos(tau * (rr / pitch_mm + amplitude * modulation))
-        h = np.where(rr < size_mm / pixels, 0.5, h)
-    elif pattern == 'radialchecker':
-        h = _radial_checker_height(rr, theta - ang, size_mm / 2, radial_inner_radius_mm,
-                                   int(checker_rings), int(checker_sectors), checker_growth, phase, bevel_width_mm)
-    elif pattern == 'turbine':
-        h = _turbine_height(rr, theta - ang, size_mm / 2, radial_inner_radius_mm,
-                            int(turbine_rings), int(segments), turbine_twist,
-                            turbine_line_width_mm, bevel_width_mm, phase)
-    elif pattern == 'sectorrings':
-        rings = .5 + .5 * np.cos(tau * (rr / pitch_mm + phase))
-        sector = .5 + .5 * np.cos(segments * theta)
-        h = np.clip(rings * (.5 + .5 * sector), 0, 1)
-    elif pattern == 'honeycomb':
-        # Signed distance to the six flat edges of the nearest hexagonal cell.
-        xx, yy = _hex_cell_coordinates(u, v)
-        edge = .5 - np.maximum.reduce([np.abs(xx),
-            np.abs(.5*xx + np.sqrt(3)/2*yy),
-            np.abs(-.5*xx + np.sqrt(3)/2*yy)])
-        # Recessed hexagonal joints, bevel, then a flat cell interior.
-        joint_half = .025
-        bevel = .10 + .30*softness
-        h = np.clip((edge-joint_half)/bevel, 0, 1)
-    elif pattern == 'perlage':
-        h = _perlage_height(u + phase, v + phase, pitch_mm,
-                            perlage_ring_pitch_mm, perlage_overlap)
-    elif pattern == 'diamondlattice':
-        t = math.radians(angle_deg)
-        a = (pattern_x*np.cos(t) + pattern_y*np.sin(t))/pitch_mm
-        b = (pattern_x*np.cos(t) - pattern_y*np.sin(t))/pitch_mm
-        da = np.abs(frac(a + phase)-.5)*2
-        db = np.abs(frac(b + phase)-.5)*2
-        h = np.clip((1-da)*(1-db), 0, 1)
-    elif pattern == 'isometriccubes':
-        h = _cube_height(u + phase, v + phase, pitch_mm, cube_gap_mm, cube_step_fraction)
-    elif pattern == 'fanscallop':
-        xx, t, distance = _scallop_coordinates(u + phase, v + phase)
-        radial = np.hypot(xx, t)
-        ribs = .5 + .5*np.cos(tau*radial*(1+amplitude))
-        envelope = np.sin(np.pi*t)**2 * np.cos(np.pi*xx)**2
-        h = np.clip(distance/.035, 0, 1) * (.15 + .85*envelope*ribs)
-    elif pattern == 'asanoha':
-        h = _asanoha_height(u + phase, v + phase, pitch_mm, line_width_mm, asanoha_style)
-
     h = np.asarray(h, dtype=np.float32)
     if invert:
         h = 1 - h
